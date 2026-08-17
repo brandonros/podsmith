@@ -1,0 +1,71 @@
+image:
+  repository: mcr.microsoft.com/devcontainers/dotnet
+  tag: "10.0"
+  pullPolicy: IfNotPresent
+
+# The devcontainer images define uid/gid 1000 ("vscode").
+user:
+  uid: 1000
+  gid: 1000
+  home: /home/vscode
+
+workspace:
+  path: /workspaces/podsmith
+
+persistence:
+  size: 10Gi
+  # "" uses the cluster default StorageClass (local-path on k3s).
+  storageClass: ""
+  accessMode: ReadWriteOnce
+
+debugger:
+  # Standalone vsdbg, installed by the entrypoint and cached on the PVC.
+  # VS Code talks to it over `kubectl exec` via launch.json pipeTransport.
+  path: /vsdbg
+  version: latest
+
+  # Launch works out of the box; attach needs one extra step on the node.
+  # The container always runs as `vscode` (uid 1000), and Linux clears the
+  # permitted/effective capability sets for non-root uids — verified
+  # in-cluster: CapPrm was 0 even with SYS_PTRACE added, which left it in
+  # CapBnd alone. With the node at kernel.yama.ptrace_scope=1 that means:
+  #
+  #   F5 / launch  -> works. vsdbg forks the target, and yama always permits
+  #                   tracing your own descendants. Confirmed over DAP:
+  #                   `response launch success=True` as uid 1000.
+  #   attach to an
+  #   existing pid -> fails with "Unable to attach to CoreCLR", because
+  #                   tracing a non-descendant needs CAP_SYS_PTRACE.
+  #
+  # Both entries exist in .vscode/launch.json. To use "Attach in k3s", relax
+  # ptrace_scope on the node rather than running this container as root:
+  #   limactl shell k3s -- sudo sysctl -w kernel.yama.ptrace_scope=0
+  # Does not survive a Lima reboot.
+
+# Node is 4 CPU / 8Gi total. Roslyn + vsdbg + the app want ~3-4Gi under load,
+# so leave headroom for k3s itself.
+resources:
+  requests:
+    cpu: 500m
+    memory: 2Gi
+  limits:
+    cpu: 3500m
+    memory: 5Gi
+
+service:
+  enabled: true
+  # Forward it from the VS Code Kubernetes extension.
+  type: ClusterIP
+  port: 5000
+
+env:
+  - name: ASPNETCORE_URLS
+    value: http://0.0.0.0:5000
+  - name: DOTNET_CLI_TELEMETRY_OPTOUT
+    value: "1"
+  - name: DOTNET_NOLOGO
+    value: "1"
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

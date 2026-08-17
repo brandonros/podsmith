@@ -1,0 +1,143 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "podsmith.fullname" . }}
+  labels:
+    {{- include "podsmith.labels" . | nindent 4 }}
+spec:
+  # A dev box is a pet: exactly one, stable name, stable volume.
+  replicas: 1
+  serviceName: {{ include "podsmith.fullname" . }}
+  # RWO volume — never let a new pod start before the old one releases it.
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      {{- include "podsmith.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "podsmith.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/entrypoint: {{ include (print $.Template.BasePath "/configmap-entrypoint.yaml") . | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        # No runAsNonRoot here: it is a pod-wide policy and the init-dirs
+        # container must be root to chown the volume. The uid below is what
+        # actually pins the dev container to a non-root user.
+        runAsUser: {{ .Values.user.uid }}
+        runAsGroup: {{ .Values.user.gid }}
+        fsGroup: {{ .Values.user.gid }}
+        fsGroupChangePolicy: OnRootMismatch
+        # Both are required for vsdbg. The default seccomp profile blocks
+        # syscalls it needs, and containerd's default AppArmor profile denies
+        # ptrace/signal unless tracer and target carry the same label —
+        # confirmed in the node's audit log:
+        #   apparmor="DENIED" operation="ptrace"
+        #     profile="cri-containerd.apparmor.d"
+        #     peer="cri-containerd.apparmor.d//&unconfined"
+        seccompProfile:
+          type: Unconfined
+        appArmorProfile:
+          type: Unconfined
+      initContainers:
+        # The only thing here that is root, and only to hand the volume to
+        # uid 1000: kubelet creates missing subPath directories as root:root
+        # and fsGroup does not reliably fix them.
+        - name: init-dirs
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          command:
+            - bash
+            - -euc
+            - |
+              mkdir -p /pv/workspaces /pv/nuget /pv/vsdbg
+              # Only touch what is actually mis-owned, so this stays fast
+              # once the nuget cache has tens of thousands of files.
+              find /pv \! -user {{ .Values.user.uid }} \
+                -exec chown {{ .Values.user.uid }}:{{ .Values.user.gid }} {} +
+          volumeMounts:
+            - name: data
+              mountPath: /pv
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+      containers:
+        - name: podsmith
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/opt/podsmith/entrypoint.sh"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          workingDir: {{ .Values.workspace.path }}
+          env:
+            - name: HOME
+              value: {{ .Values.user.home | quote }}
+            - name: NUGET_PACKAGES
+              value: {{ printf "%s/.nuget/packages" .Values.user.home | quote }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.workspace.path }}
+              subPath: workspaces
+            # Otherwise every pod restart re-downloads the world.
+            # The whole .nuget dir, not just packages/ — kubelet would create
+            # the parent as root:root and NuGet.Config could not be written.
+            - name: data
+              mountPath: {{ printf "%s/.nuget" .Values.user.home }}
+              subPath: nuget
+            - name: data
+              mountPath: {{ .Values.debugger.path }}
+              subPath: vsdbg
+            - name: entrypoint
+              mountPath: /opt/podsmith
+              readOnly: true
+          # Without this the pod reports Ready while vsdbg is still
+          # downloading, and `helm --wait` returns on an unusable pod.
+          readinessProbe:
+            exec:
+              command: ["test", "-x", "{{ .Values.debugger.path }}/vsdbg"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 60
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: entrypoint
+          configMap:
+            name: {{ include "podsmith.fullname" . }}-entrypoint
+            defaultMode: 0755
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [{{ .Values.persistence.accessMode }}]
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

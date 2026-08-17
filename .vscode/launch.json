@@ -1,0 +1,57 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Launch in k3s",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "sync-and-build",
+      "program": "/usr/bin/dotnet",
+      "args": ["/workspaces/podsmith/bin/Debug/net10.0/Podsmith.Api.dll"],
+      "cwd": "/workspaces/podsmith",
+      "stopAtEntry": false,
+      "console": "internalConsole",
+      "requireExactSource": false,
+      "justMyCode": true,
+      "pipeTransport": {
+        "pipeProgram": "kubectl",
+        // -c podsmith matters: without it kubectl writes "Defaulted container"
+        // to stderr and the C# extension reports it as a pipe program error.
+        "pipeArgs": ["-n", "podsmith", "exec", "-i", "-c", "podsmith", "podsmith-0", "--"],
+        "debuggerPath": "/vsdbg/vsdbg",
+        "pipeCwd": "${workspaceFolder}",
+        "quoteArgs": false
+      },
+      "sourceFileMap": {
+        "/workspaces/podsmith": "${workspaceFolder}"
+      },
+      "env": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    },
+    {
+      // Attach needs two things beyond the pipe, both verified:
+      //   1. AppArmor unconfined on the pod (set by charts/podsmith)
+      //   2. kernel.yama.ptrace_scope=0 on the node, because the container
+      //      runs as uid 1000 and cannot hold CAP_SYS_PTRACE:
+      //        limactl shell k3s -- sudo sysctl -w kernel.yama.ptrace_scope=0
+      // At scope=1 this fails with "Unable to attach to CoreCLR".
+      "name": "Attach in k3s",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "${command:pickRemoteProcess}",
+      "requireExactSource": false,
+      "justMyCode": true,
+      "pipeTransport": {
+        "pipeProgram": "kubectl",
+        "pipeArgs": ["-n", "podsmith", "exec", "-i", "-c", "podsmith", "podsmith-0", "--"],
+        "debuggerPath": "/vsdbg/vsdbg",
+        "pipeCwd": "${workspaceFolder}",
+        "quoteArgs": false
+      },
+      "sourceFileMap": {
+        "/workspaces/podsmith": "${workspaceFolder}"
+      }
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "podsmith.fullname" . }}-entrypoint
+  labels:
+    {{- include "podsmith.labels" . | nindent 4 }}
+data:
+  entrypoint.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    VSDBG_DIR="{{ .Values.debugger.path }}"
+
+    # Cached on the PVC, so this only downloads once.
+    if [ ! -x "${VSDBG_DIR}/vsdbg" ]; then
+      echo "==> installing vsdbg ({{ .Values.debugger.version }}) into ${VSDBG_DIR}"
+      curl -sSL https://aka.ms/getvsdbgsh \
+        | bash /dev/stdin -v {{ .Values.debugger.version }} -l "${VSDBG_DIR}"
+    fi
+
+    echo "==> vsdbg : ${VSDBG_DIR}/vsdbg"
+    echo "==> dotnet: $(dotnet --version 2>/dev/null || echo missing)"
+    echo "==> nuget : ${NUGET_PACKAGES:-unset}"
+    echo "==> ready; debug from local VS Code over kubectl exec (pipeTransport)"
+
+    exec sleep infinity
