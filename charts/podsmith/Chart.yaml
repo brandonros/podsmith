@@ -1,6 +1,7 @@
 apiVersion: v2
 name: podsmith
-description: A persistent .NET dev container in Kubernetes, debugged from local VS Code over kubectl exec
+description: A persistent .NET dev container in Kubernetes for any C# project, debugged from local VS Code over kubectl exec
 type: application
-version: 0.1.0
+version: 0.2.0
+# The .NET SDK the default image ships. Override image.tag for other versions.
 appVersion: "10.0"

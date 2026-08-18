@@ -1,0 +1,499 @@
+#!/usr/bin/env bash
+#
+# podsmith — develop and debug any .NET project inside a persistent
+# Kubernetes dev pod, driven from local VS Code over `kubectl exec`.
+#
+# Stateless by design: there is no config file. Every setting resolves as
+#   flag  >  environment variable  >  detected default
+# so a plain `podsmith up` works in an unconfigured project directory, and
+# anything it guessed wrong is one flag away. `podsmith config` prints the
+# fully resolved set, which is the fastest way to see what was detected.
+#
+set -euo pipefail
+
+readonly SELF="${BASH_SOURCE[0]}"
+readonly PROGNAME="$(basename "$SELF")"
+
+# The container name is fixed by the chart, not by the project. Every kubectl
+# call passes -c explicitly: without it kubectl writes "Defaulted container"
+# to stderr, and the C# extension reports that as a pipe program error.
+readonly CONTAINER=podsmith
+
+die()  { printf '%s: %s\n' "$PROGNAME" "$*" >&2; exit 1; }
+warn() { printf '%s: %s\n' "$PROGNAME" "$*" >&2; }
+note() { printf '==> %s\n' "$*" >&2; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "required tool not found: $1"; }
+
+# Resolve a symlinked invocation so `ln -s .../bin/podsmith /usr/local/bin`
+# still finds the chart shipped alongside it.
+self_dir() {
+  local src="$SELF" dir
+  while [ -L "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ $src != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+# Kubernetes object names are DNS-1123 labels: lowercase alphanumeric and
+# dashes only. Directory names routinely are not (My.Api, Foo_Bar).
+sanitize() {
+  local s
+  s="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/-\{2,\}/-/g; s/^-//; s/-$//')"
+  printf '%s' "${s:0:53}"
+}
+
+# Pull a single MSBuild property out of a .csproj without a build. Good enough
+# for the flat property groups these files actually use; anything conditional
+# or imported is what --tfm and --assembly are for.
+msbuild_prop() {
+  sed -n "s#.*<$2>\([^<]*\)</$2>.*#\1#p" "$1" 2>/dev/null | head -n1
+}
+
+usage() {
+  cat <<'EOF'
+podsmith — a persistent .NET dev pod in Kubernetes, debugged from local VS Code.
+
+USAGE
+  podsmith <command> [options] [-- args...]
+
+COMMANDS
+  up                 Install/upgrade the dev pod and wait for it to be ready
+  down               Uninstall the release (--purge also deletes the volume)
+  status             Show release and pod status
+  config             Print every resolved setting and exit (detects nothing else)
+
+  sync               Copy the local project into the pod
+  build              Sync, then `dotnet build` in the pod
+  run                Sync, build, then run the app in the pod (Ctrl-C to stop)
+  exec -- <cmd>      Run a command in the pod
+  shell              Interactive bash in the pod
+  logs               Tail the pod's logs
+  forward            Port-forward the app port to localhost
+  restart            Delete the pod so the StatefulSet recreates it
+
+  vscode             Write .vscode/launch.json and tasks.json for this project
+
+OPTIONS                                   ENV                    DEFAULT
+  -d, --dir PATH      local project root  PODSMITH_DIR           $PWD
+  -n, --name NAME     release + pod name  PODSMITH_NAME          basename of --dir
+  -N, --namespace NS  namespace           PODSMITH_NAMESPACE     same as --name
+  -p, --project PATH  .csproj, rel to dir PODSMITH_PROJECT       the only .csproj found
+      --assembly NAME output assembly     PODSMITH_ASSEMBLY      from .csproj
+      --tfm TFM       target framework    PODSMITH_TFM           from .csproj
+      --config CONF   Debug | Release     PODSMITH_CONFIG        Debug
+      --port PORT     app port            PODSMITH_PORT          5000
+      --workspace PATH  path in pod       PODSMITH_WORKSPACE     /workspaces/<name>
+      --image REPO    dev image           PODSMITH_IMAGE         chart default
+      --image-tag TAG image tag           PODSMITH_IMAGE_TAG     from --tfm (net10.0 -> 10.0)
+      --chart PATH    chart directory     PODSMITH_CHART         alongside this script
+      --context CTX   kubectl context     PODSMITH_CONTEXT       current context
+      --exclude PAT   extra sync excludes PODSMITH_EXCLUDE       (repeatable)
+  -h, --help          Show this help
+
+Arguments after `--` are passed through: to the command for `exec`, to the app
+for `run`, and to `helm upgrade` for `up` (e.g. `podsmith up -- --set resources.limits.cpu=2`).
+
+EXAMPLES
+  cd ~/src/my-api && podsmith up && podsmith vscode   # then hit F5
+  podsmith build --project src/My.Api/My.Api.csproj
+  podsmith run -- --urls http://0.0.0.0:8080
+  PODSMITH_NAME=scratch podsmith shell
+EOF
+}
+
+# ---------------------------------------------------------------- arguments
+
+CMD=""
+REST=()
+PASSTHRU=()
+EXCLUDES=()
+
+# Seed from the environment; flags overwrite below.
+OPT_DIR="${PODSMITH_DIR:-}"
+OPT_NAME="${PODSMITH_NAME:-}"
+OPT_NS="${PODSMITH_NAMESPACE:-}"
+OPT_PROJECT="${PODSMITH_PROJECT:-}"
+OPT_ASSEMBLY="${PODSMITH_ASSEMBLY:-}"
+OPT_TFM="${PODSMITH_TFM:-}"
+OPT_CONFIG="${PODSMITH_CONFIG:-}"
+OPT_PORT="${PODSMITH_PORT:-}"
+OPT_WORKSPACE="${PODSMITH_WORKSPACE:-}"
+OPT_IMAGE="${PODSMITH_IMAGE:-}"
+OPT_IMAGE_TAG="${PODSMITH_IMAGE_TAG:-}"
+OPT_CHART="${PODSMITH_CHART:-}"
+OPT_CONTEXT="${PODSMITH_CONTEXT:-}"
+OPT_PURGE=0
+[ -n "${PODSMITH_EXCLUDE:-}" ] && EXCLUDES+=("$PODSMITH_EXCLUDE")
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --)                   shift; PASSTHRU=("$@"); break ;;
+    -d|--dir)             OPT_DIR="${2:?--dir needs a value}"; shift 2 ;;
+    -n|--name)            OPT_NAME="${2:?--name needs a value}"; shift 2 ;;
+    -N|--namespace)       OPT_NS="${2:?--namespace needs a value}"; shift 2 ;;
+    -p|--project)         OPT_PROJECT="${2:?--project needs a value}"; shift 2 ;;
+    --assembly)           OPT_ASSEMBLY="${2:?--assembly needs a value}"; shift 2 ;;
+    --tfm)                OPT_TFM="${2:?--tfm needs a value}"; shift 2 ;;
+    --config)             OPT_CONFIG="${2:?--config needs a value}"; shift 2 ;;
+    --port)               OPT_PORT="${2:?--port needs a value}"; shift 2 ;;
+    --workspace)          OPT_WORKSPACE="${2:?--workspace needs a value}"; shift 2 ;;
+    --image)              OPT_IMAGE="${2:?--image needs a value}"; shift 2 ;;
+    --image-tag)          OPT_IMAGE_TAG="${2:?--image-tag needs a value}"; shift 2 ;;
+    --chart)              OPT_CHART="${2:?--chart needs a value}"; shift 2 ;;
+    --context)            OPT_CONTEXT="${2:?--context needs a value}"; shift 2 ;;
+    --exclude)            EXCLUDES+=("${2:?--exclude needs a value}"); shift 2 ;;
+    --purge)              OPT_PURGE=1; shift ;;
+    -h|--help|help)       usage; exit 0 ;;
+    -*)                   die "unknown option: $1 (try --help)" ;;
+    *)                    if [ -z "$CMD" ]; then CMD="$1"; else REST+=("$1"); fi; shift ;;
+  esac
+done
+
+[ -n "$CMD" ] || { usage; exit 2; }
+
+case "$CMD" in
+  up|down|status|config|sync|build|run|exec|shell|sh|logs|forward|pf|restart|vscode) ;;
+  *) die "unknown command: $CMD (try --help)" ;;
+esac
+
+# ------------------------------------------------------------ configuration
+
+DIR="${OPT_DIR:-$PWD}"
+[ -d "$DIR" ] || die "not a directory: $DIR"
+DIR="$(cd "$DIR" && pwd)"
+
+NAME="${OPT_NAME:-$(sanitize "$(basename "$DIR")")}"
+[ -n "$NAME" ] || die "could not derive a name from $DIR — pass --name"
+NAMESPACE="${OPT_NS:-$NAME}"
+POD="$NAME-0"
+WORKSPACE="${OPT_WORKSPACE:-/workspaces/$NAME}"
+BUILD_CONFIG="${OPT_CONFIG:-Debug}"
+PORT="${OPT_PORT:-5000}"
+CHART="${OPT_CHART:-$(self_dir)/../charts/podsmith}"
+[ -d "$CHART" ] && CHART="$(cd "$CHART" && pwd)"
+
+# Locate the .csproj. Shallow first — a repo root with one project is the
+# common case — then a pruned recursive walk before giving up.
+PROJECT="$OPT_PROJECT"
+if [ -z "$PROJECT" ]; then
+  found=()
+  while IFS= read -r f; do found+=("$f"); done < <(
+    find "$DIR" -maxdepth 1 -name '*.csproj' -type f 2>/dev/null | sort
+  )
+  if [ ${#found[@]} -eq 0 ]; then
+    while IFS= read -r f; do found+=("$f"); done < <(
+      find "$DIR" \( -name bin -o -name obj -o -name .git -o -name node_modules \) -prune \
+        -o -name '*.csproj' -type f -print 2>/dev/null | sort
+    )
+  fi
+  case ${#found[@]} in
+    0) PROJECT="" ;;
+    1) PROJECT="${found[0]#$DIR/}" ;;
+    *) die "found ${#found[@]} .csproj files under $DIR — pass --project
+$(printf '  %s\n' "${found[@]#$DIR/}")" ;;
+  esac
+fi
+
+PROJECT_ABS=""
+if [ -n "$PROJECT" ]; then
+  PROJECT_ABS="$DIR/$PROJECT"
+  [ -f "$PROJECT_ABS" ] || die "no such project: $PROJECT_ABS"
+fi
+
+TFM="$OPT_TFM"
+[ -z "$TFM" ] && [ -n "$PROJECT_ABS" ] && TFM="$(msbuild_prop "$PROJECT_ABS" TargetFramework)"
+TFM="${TFM:-net10.0}"
+
+ASSEMBLY="$OPT_ASSEMBLY"
+[ -z "$ASSEMBLY" ] && [ -n "$PROJECT_ABS" ] && ASSEMBLY="$(msbuild_prop "$PROJECT_ABS" AssemblyName)"
+if [ -z "$ASSEMBLY" ] && [ -n "$PROJECT" ]; then
+  ASSEMBLY="$(basename "$PROJECT" .csproj)"
+fi
+
+# net10.0 -> 10.0, matching the mcr.microsoft.com/devcontainers/dotnet tags.
+IMAGE_TAG="$OPT_IMAGE_TAG"
+if [ -z "$IMAGE_TAG" ]; then
+  IMAGE_TAG="$(printf '%s' "$TFM" | sed -nE 's/^net([0-9]+\.[0-9]+)$/\1/p')"
+fi
+
+# Output lives next to the project file, not at the repo root.
+PROJECT_SUBDIR="$(dirname "${PROJECT:-.}")"
+[ "$PROJECT_SUBDIR" = "." ] && PROJECT_SUBDIR=""
+if [ -n "$PROJECT_SUBDIR" ]; then
+  DLL="$WORKSPACE/$PROJECT_SUBDIR/bin/$BUILD_CONFIG/$TFM/$ASSEMBLY.dll"
+else
+  DLL="$WORKSPACE/bin/$BUILD_CONFIG/$TFM/$ASSEMBLY.dll"
+fi
+
+KUBECTL=(kubectl)
+[ -n "$OPT_CONTEXT" ] && KUBECTL+=(--context "$OPT_CONTEXT")
+KUBECTL+=(-n "$NAMESPACE")
+
+# In-pod exec, non-interactive.
+kexec()  { "${KUBECTL[@]}" exec -c "$CONTAINER" "$POD" -- "$@"; }
+# In-pod exec with stdin, for tar and interactive shells.
+kexeci() { "${KUBECTL[@]}" exec -i -c "$CONTAINER" "$POD" -- "$@"; }
+
+require_project() {
+  [ -n "$PROJECT" ] || die "no .csproj found under $DIR — pass --project"
+}
+
+require_pod() {
+  "${KUBECTL[@]}" get pod "$POD" >/dev/null 2>&1 \
+    || die "pod $POD not found in namespace $NAMESPACE — run \`$PROGNAME up\` first"
+}
+
+# ------------------------------------------------------------------ commands
+
+cmd_config() {
+  local dll_display="$DLL"
+  [ -n "$ASSEMBLY" ] || dll_display="<unknown>"
+  cat <<EOF
+dir           $DIR
+name          $NAME
+namespace     $NAMESPACE
+pod           $POD
+container     $CONTAINER
+context       ${OPT_CONTEXT:-<current>}
+project       ${PROJECT:-<none found>}
+assembly      ${ASSEMBLY:-<unknown>}
+tfm           $TFM
+configuration $BUILD_CONFIG
+port          $PORT
+workspace     $WORKSPACE
+dll           $dll_display
+image         ${OPT_IMAGE:-<chart default>}:${IMAGE_TAG:-<chart default>}
+chart         $CHART
+EOF
+}
+
+cmd_up() {
+  need helm
+  [ -d "$CHART" ] || die "chart not found: $CHART (pass --chart)"
+
+  local args=(upgrade --install "$NAME" "$CHART"
+              --namespace "$NAMESPACE" --create-namespace --wait --timeout 10m
+              --set "fullnameOverride=$NAME"
+              --set "workspace.path=$WORKSPACE"
+              --set "service.port=$PORT")
+  [ -n "$OPT_IMAGE" ]     && args+=(--set "image.repository=$OPT_IMAGE")
+  [ -n "$IMAGE_TAG" ]     && args+=(--set "image.tag=$IMAGE_TAG")
+  [ -n "$OPT_CONTEXT" ]   && args+=(--kube-context "$OPT_CONTEXT")
+  args+=(${PASSTHRU[@]+"${PASSTHRU[@]}"})
+
+  note "installing $NAME into namespace $NAMESPACE (first run downloads vsdbg)"
+  helm "${args[@]}"
+  note "ready: $POD  ->  $WORKSPACE"
+}
+
+cmd_down() {
+  need helm
+  local args=(uninstall "$NAME" --namespace "$NAMESPACE")
+  [ -n "$OPT_CONTEXT" ] && args+=(--kube-context "$OPT_CONTEXT")
+  helm "${args[@]}"
+  if [ "$OPT_PURGE" -eq 1 ]; then
+    # StatefulSet PVCs outlive the release by design; --purge is the opt-in
+    # that also throws away the workspace, NuGet cache and vsdbg install.
+    note "purging persistent volume claims for $NAME"
+    "${KUBECTL[@]}" delete pvc -l "app.kubernetes.io/instance=$NAME" --ignore-not-found
+  else
+    note "volume kept; \`$PROGNAME down --purge\` also deletes it"
+  fi
+}
+
+cmd_status() {
+  "${KUBECTL[@]}" get pod "$POD" -o wide 2>/dev/null \
+    || die "pod $POD not found in namespace $NAMESPACE"
+}
+
+cmd_sync() {
+  require_project
+  require_pod
+
+  local tar_args=(-cf - --exclude .git --exclude bin --exclude obj)
+  local pat
+  for pat in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do tar_args+=(--exclude "$pat"); done
+  tar_args+=(.)
+
+  # macOS tar writes ._AppleDouble sidecars that the C# compiler then tries to
+  # compile. --no-xattrs is not enough on its own; this is the flag that works.
+  COPYFILE_DISABLE=1 tar -C "$DIR" "${tar_args[@]}" \
+    | kexeci bash -c "mkdir -p '$WORKSPACE' && tar -xf - -C '$WORKSPACE'"
+}
+
+cmd_build() {
+  require_project
+  cmd_sync
+  # Rewrite pod paths to local ones so VS Code's $msCompile matcher makes
+  # errors clickable in the local editor.
+  kexec dotnet build "$WORKSPACE/$PROJECT" -c "$BUILD_CONFIG" \
+    | sed "s#$WORKSPACE/#$DIR/#g"
+}
+
+cmd_run() {
+  cmd_build
+  require_pod
+  note "running $DLL"
+  "${KUBECTL[@]}" exec -it -c "$CONTAINER" "$POD" -- \
+    dotnet "$DLL" ${PASSTHRU[@]+"${PASSTHRU[@]}"}
+}
+
+cmd_exec() {
+  require_pod
+  local args=(${PASSTHRU[@]+"${PASSTHRU[@]}"})
+  [ ${#args[@]} -eq 0 ] && args=(${REST[@]+"${REST[@]}"})
+  [ ${#args[@]} -gt 0 ] || die "exec needs a command, e.g. \`$PROGNAME exec -- ls -la\`"
+  "${KUBECTL[@]}" exec -it -c "$CONTAINER" "$POD" -- "${args[@]}"
+}
+
+cmd_shell() {
+  require_pod
+  "${KUBECTL[@]}" exec -it -c "$CONTAINER" "$POD" -- bash
+}
+
+cmd_logs() {
+  require_pod
+  "${KUBECTL[@]}" logs -f -c "$CONTAINER" "$POD" ${PASSTHRU[@]+"${PASSTHRU[@]}"}
+}
+
+cmd_forward() {
+  require_pod
+  note "http://localhost:$PORT -> $POD:$PORT"
+  "${KUBECTL[@]}" port-forward "$POD" "$PORT:$PORT"
+}
+
+cmd_restart() {
+  require_pod
+  "${KUBECTL[@]}" delete pod "$POD"
+  note "waiting for $POD to come back"
+  "${KUBECTL[@]}" wait --for=condition=ready "pod/$POD" --timeout=10m
+}
+
+cmd_vscode() {
+  require_project
+  local out="$DIR/.vscode"
+  mkdir -p "$out"
+
+  # Everything project-specific is baked in here, which is why this is a
+  # generator: the CLI stays stateless, and VS Code gets literal values it
+  # can use without knowing podsmith exists.
+  cat > "$out/launch.json" <<EOF
+{
+  // Generated by \`podsmith vscode\`. Re-run it if the project moves or is renamed.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Launch in $NAME",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "podsmith: build",
+      "program": "/usr/bin/dotnet",
+      "args": ["$DLL"],
+      "cwd": "$WORKSPACE",
+      "stopAtEntry": false,
+      "console": "internalConsole",
+      "requireExactSource": false,
+      "justMyCode": true,
+      "pipeTransport": {
+        "pipeProgram": "kubectl",
+        // -c $CONTAINER matters: without it kubectl writes "Defaulted container"
+        // to stderr and the C# extension reports it as a pipe program error.
+        "pipeArgs": ["-n", "$NAMESPACE", "exec", "-i", "-c", "$CONTAINER", "$POD", "--"],
+        "debuggerPath": "/vsdbg/vsdbg",
+        "pipeCwd": "\${workspaceFolder}",
+        "quoteArgs": false
+      },
+      "sourceFileMap": {
+        "$WORKSPACE": "\${workspaceFolder}"
+      },
+      "env": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    },
+    {
+      // Attach needs two things beyond the pipe, both verified:
+      //   1. AppArmor unconfined on the pod (set by the podsmith chart)
+      //   2. kernel.yama.ptrace_scope=0 on the node, because the container
+      //      runs as uid 1000 and cannot hold CAP_SYS_PTRACE.
+      // At scope=1 this fails with "Unable to attach to CoreCLR".
+      "name": "Attach in $NAME",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "\${command:pickRemoteProcess}",
+      "requireExactSource": false,
+      "justMyCode": true,
+      "pipeTransport": {
+        "pipeProgram": "kubectl",
+        "pipeArgs": ["-n", "$NAMESPACE", "exec", "-i", "-c", "$CONTAINER", "$POD", "--"],
+        "debuggerPath": "/vsdbg/vsdbg",
+        "pipeCwd": "\${workspaceFolder}",
+        "quoteArgs": false
+      },
+      "sourceFileMap": {
+        "$WORKSPACE": "\${workspaceFolder}"
+      }
+    }
+  ]
+}
+EOF
+
+  # Tasks shell out to the CLI rather than inlining kubectl, so the pod name
+  # and namespace live in exactly one place.
+  cat > "$out/tasks.json" <<EOF
+{
+  // Generated by \`podsmith vscode\`.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "podsmith: build",
+      "type": "shell",
+      "command": "podsmith build --name $NAME --project $PROJECT",
+      "options": { "cwd": "\${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": "\$msCompile"
+    },
+    {
+      "label": "podsmith: forward",
+      "type": "shell",
+      "command": "podsmith forward --name $NAME --port $PORT",
+      "options": { "cwd": "\${workspaceFolder}" },
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "podsmith: shell",
+      "type": "shell",
+      "command": "podsmith shell --name $NAME",
+      "options": { "cwd": "\${workspaceFolder}" },
+      "problemMatcher": []
+    }
+  ]
+}
+EOF
+
+  note "wrote $out/launch.json and $out/tasks.json"
+  note "F5 -> \"Launch in $NAME\""
+}
+
+# ------------------------------------------------------------------ dispatch
+
+need kubectl
+
+case "$CMD" in
+  up)         cmd_up ;;
+  down)       cmd_down ;;
+  status)     cmd_status ;;
+  config)     cmd_config ;;
+  sync)       cmd_sync ;;
+  build)      cmd_build ;;
+  run)        cmd_run ;;
+  exec)       cmd_exec ;;
+  shell|sh)   cmd_shell ;;
+  logs)       cmd_logs ;;
+  forward|pf) cmd_forward ;;
+  restart)    cmd_restart ;;
+  vscode)     cmd_vscode ;;
+esac

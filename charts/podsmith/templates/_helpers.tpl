@@ -26,3 +26,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/name: {{ include "podsmith.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
+
+{{/*
+Workspace path inside the pod. The CLI always passes this explicitly; the
+fallback keeps a bare `helm install` usable.
+*/}}
+{{- define "podsmith.workspace" -}}
+{{- default (printf "/workspaces/%s" (include "podsmith.fullname" .)) .Values.workspace.path -}}
+{{- end -}}
