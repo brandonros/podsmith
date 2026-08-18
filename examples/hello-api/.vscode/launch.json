@@ -31,11 +31,6 @@
       }
     },
     {
-      // Attach needs two things beyond the pipe, both verified:
-      //   1. AppArmor unconfined on the pod (set by the podsmith chart)
-      //   2. kernel.yama.ptrace_scope=0 on the node, because the container
-      //      runs as uid 1000 and cannot hold CAP_SYS_PTRACE.
-      // At scope=1 this fails with "Unable to attach to CoreCLR".
       "name": "Attach in hello-api",
       "type": "coreclr",
       "request": "attach",

@@ -100,16 +100,3 @@ locally lingers in the pod until `podsmith exec -- rm ...` or a
 Only the container name (`podsmith`) is fixed, because every `kubectl` call
 must pass `-c` explicitly: without it kubectl writes `Defaulted container` to
 stderr and the C# extension reports it as a pipe program error.
-
-## Attach
-
-Attaching to an already-running process additionally needs the node relaxed,
-because the container runs as uid 1000 and cannot hold `CAP_SYS_PTRACE`:
-
-```bash
-limactl shell k3s -- sudo sysctl -w kernel.yama.ptrace_scope=0
-```
-
-Does not survive a Lima reboot. Without it: `Unable to attach to CoreCLR`.
-Launch (F5) is unaffected — vsdbg forks the target, and yama always permits
-tracing your own descendants.

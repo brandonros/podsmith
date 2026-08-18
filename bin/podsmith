@@ -313,13 +313,15 @@ cmd_sync() {
   require_project
   require_pod
 
-  local tar_args=(-cf - --exclude .git --exclude bin --exclude obj)
+  local tar_args=(-cf - --no-xattrs --exclude .git --exclude bin --exclude obj)
   local pat
   for pat in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do tar_args+=(--exclude "$pat"); done
   tar_args+=(.)
 
-  # macOS tar writes ._AppleDouble sidecars that the C# compiler then tries to
-  # compile. --no-xattrs is not enough on its own; this is the flag that works.
+  # Two separate macOS tar problems: COPYFILE_DISABLE stops the ._AppleDouble
+  # sidecars that the C# compiler would otherwise try to compile, and
+  # --no-xattrs stops GNU tar in the pod warning about com.apple.provenance
+  # headers on every single file. Neither one covers the other.
   COPYFILE_DISABLE=1 tar -C "$DIR" "${tar_args[@]}" \
     | kexeci bash -c "mkdir -p '$WORKSPACE' && tar -xf - -C '$WORKSPACE'"
 }
@@ -369,6 +371,14 @@ cmd_restart() {
   require_pod
   "${KUBECTL[@]}" delete pod "$POD"
   note "waiting for $POD to come back"
+  # The StatefulSet recreates the pod a moment after the delete returns, and
+  # `kubectl wait` fails outright on a name that does not exist yet rather
+  # than waiting for it. Poll for existence first, then wait on readiness.
+  local i
+  for i in $(seq 1 90); do
+    "${KUBECTL[@]}" get pod "$POD" >/dev/null 2>&1 && break
+    sleep 2
+  done
   "${KUBECTL[@]}" wait --for=condition=ready "pod/$POD" --timeout=10m
 }
 
@@ -399,8 +409,6 @@ cmd_vscode() {
       "justMyCode": true,
       "pipeTransport": {
         "pipeProgram": "kubectl",
-        // -c $CONTAINER matters: without it kubectl writes "Defaulted container"
-        // to stderr and the C# extension reports it as a pipe program error.
         "pipeArgs": ["-n", "$NAMESPACE", "exec", "-i", "-c", "$CONTAINER", "$POD", "--"],
         "debuggerPath": "/vsdbg/vsdbg",
         "pipeCwd": "\${workspaceFolder}",
@@ -414,11 +422,6 @@ cmd_vscode() {
       }
     },
     {
-      // Attach needs two things beyond the pipe, both verified:
-      //   1. AppArmor unconfined on the pod (set by the podsmith chart)
-      //   2. kernel.yama.ptrace_scope=0 on the node, because the container
-      //      runs as uid 1000 and cannot hold CAP_SYS_PTRACE.
-      // At scope=1 this fails with "Unable to attach to CoreCLR".
       "name": "Attach in $NAME",
       "type": "coreclr",
       "request": "attach",
